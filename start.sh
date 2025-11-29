@@ -2,6 +2,10 @@
 
 # LLM Council - Start script
 
+export PATH="/opt/homebrew/bin:$PATH"
+export UV_CACHE_DIR="${UV_CACHE_DIR:-$PWD/.uv-cache}"
+mkdir -p "$UV_CACHE_DIR"
+
 echo "Starting LLM Council..."
 echo ""
 

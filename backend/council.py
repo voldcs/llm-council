@@ -1,24 +1,49 @@
 """3-stage LLM Council orchestration."""
 
-from typing import List, Dict, Any, Tuple
+from typing import List, Dict, Any, Tuple, Optional
+import logging
+import httpx
 from .openrouter import query_models_parallel, query_model
 from .config import COUNCIL_MODELS, CHAIRMAN_MODEL
 
+logger = logging.getLogger(__name__)
 
-async def stage1_collect_responses(user_query: str) -> List[Dict[str, Any]]:
+# Timeouts tuned for long "deep research" calls; can be increased if needed.
+STAGE1_TIMEOUT = httpx.Timeout(connect=10, read=300, write=60, pool=300)
+STAGE2_TIMEOUT = httpx.Timeout(connect=10, read=240, write=60, pool=240)
+# Overall stage deadlines (seconds); set to None to wait for all models
+STAGE1_OVERALL_TIMEOUT = None
+STAGE2_OVERALL_TIMEOUT = None
+
+
+async def stage1_collect_responses(
+    user_query: str,
+    context: Optional[str] = None
+) -> List[Dict[str, Any]]:
     """
     Stage 1: Collect individual responses from all council models.
 
     Args:
         user_query: The user's question
+        context: Optional additional context (e.g., previous synthesis or focus areas)
 
     Returns:
         List of dicts with 'model' and 'response' keys
     """
-    messages = [{"role": "user", "content": user_query}]
+    content = user_query
+    if context:
+        content = f"{user_query}\n\nAdditional context to consider:\n{context}"
+
+    messages = [{"role": "user", "content": content}]
 
     # Query all models in parallel
-    responses = await query_models_parallel(COUNCIL_MODELS, messages)
+    logger.info("Stage1: querying %d models", len(COUNCIL_MODELS))
+    responses = await query_models_parallel(
+        COUNCIL_MODELS,
+        messages,
+        timeout=STAGE1_TIMEOUT,
+        overall_timeout=STAGE1_OVERALL_TIMEOUT,
+    )
 
     # Format results
     stage1_results = []
@@ -28,6 +53,14 @@ async def stage1_collect_responses(user_query: str) -> List[Dict[str, Any]]:
                 "model": model,
                 "response": response.get('content', '')
             })
+        else:
+            logger.warning("Stage1: model %s returned no response", model)
+
+    logger.info(
+        "Stage1 complete: %d/%d model responses",
+        len(stage1_results),
+        len(COUNCIL_MODELS),
+    )
 
     return stage1_results
 
@@ -46,6 +79,10 @@ async def stage2_collect_rankings(
     Returns:
         Tuple of (rankings list, label_to_model mapping)
     """
+    if not stage1_results:
+        logger.error("Stage2 called with no Stage1 results; aborting rankings")
+        return [], {}
+
     # Create anonymized labels for responses (Response A, Response B, etc.)
     labels = [chr(65 + i) for i in range(len(stage1_results))]  # A, B, C, ...
 
@@ -95,7 +132,13 @@ Now provide your evaluation and ranking:"""
     messages = [{"role": "user", "content": ranking_prompt}]
 
     # Get rankings from all council models in parallel
-    responses = await query_models_parallel(COUNCIL_MODELS, messages)
+    logger.info("Stage2: querying %d models for rankings", len(COUNCIL_MODELS))
+    responses = await query_models_parallel(
+        COUNCIL_MODELS,
+        messages,
+        timeout=STAGE2_TIMEOUT,
+        overall_timeout=STAGE2_OVERALL_TIMEOUT,
+    )
 
     # Format results
     stage2_results = []
@@ -108,6 +151,14 @@ Now provide your evaluation and ranking:"""
                 "ranking": full_text,
                 "parsed_ranking": parsed
             })
+        else:
+            logger.warning("Stage2: model %s returned no ranking", model)
+
+    logger.info(
+        "Stage2 complete: %d/%d rankings",
+        len(stage2_results),
+        len(COUNCIL_MODELS),
+    )
 
     return stage2_results, label_to_model
 
@@ -159,15 +210,18 @@ Provide a clear, well-reasoned final answer that represents the council's collec
     messages = [{"role": "user", "content": chairman_prompt}]
 
     # Query the chairman model
+    logger.info("Stage3: querying chairman model %s", CHAIRMAN_MODEL)
     response = await query_model(CHAIRMAN_MODEL, messages)
 
     if response is None:
         # Fallback if chairman fails
+        logger.error("Stage3: chairman model %s failed", CHAIRMAN_MODEL)
         return {
             "model": CHAIRMAN_MODEL,
             "response": "Error: Unable to generate final synthesis."
         }
 
+    logger.info("Stage3 complete")
     return {
         "model": CHAIRMAN_MODEL,
         "response": response.get('content', '')
@@ -274,11 +328,13 @@ Title:"""
 
     messages = [{"role": "user", "content": title_prompt}]
 
-    # Use gemini-2.5-flash for title generation (fast and cheap)
-    response = await query_model("google/gemini-2.5-flash", messages, timeout=30.0)
+    logger.info("Title generation: querying openai/gpt-5.1")
+    # Use GPT-5.1 for title generation
+    response = await query_model("openai/gpt-5.1", messages, timeout=30.0)
 
     if response is None:
         # Fallback to a generic title
+        logger.error("Title generation failed; using fallback title")
         return "New Conversation"
 
     title = response.get('content', 'New Conversation').strip()
@@ -290,6 +346,7 @@ Title:"""
     if len(title) > 50:
         title = title[:47] + "..."
 
+    logger.info("Title generation complete: %s", title)
     return title
 
 
@@ -313,12 +370,14 @@ async def run_full_council(user_query: str) -> Tuple[List, List, Dict, Dict]:
             "response": "All models failed to respond. Please try again."
         }, {}
 
+    logger.info("Running Stage2 with %d stage1 results", len(stage1_results))
     # Stage 2: Collect rankings
     stage2_results, label_to_model = await stage2_collect_rankings(user_query, stage1_results)
 
     # Calculate aggregate rankings
     aggregate_rankings = calculate_aggregate_rankings(stage2_results, label_to_model)
 
+    logger.info("Running Stage3")
     # Stage 3: Synthesize final answer
     stage3_result = await stage3_synthesize_final(
         user_query,

@@ -1,5 +1,6 @@
 """FastAPI backend for LLM Council."""
 
+import logging
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
@@ -10,7 +11,21 @@ import json
 import asyncio
 
 from . import storage
-from .council import run_full_council, generate_conversation_title, stage1_collect_responses, stage2_collect_rankings, stage3_synthesize_final, calculate_aggregate_rankings
+from .council import (
+    run_full_council,
+    generate_conversation_title,
+    stage1_collect_responses,
+    stage2_collect_rankings,
+    stage3_synthesize_final,
+    calculate_aggregate_rankings,
+)
+
+# Basic logging config (stdout)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="LLM Council API")
 
@@ -85,6 +100,7 @@ async def send_message(conversation_id: str, request: SendMessageRequest):
     Send a message and run the 3-stage council process.
     Returns the complete response with all stages.
     """
+    logger.info("send_message received for conversation %s", conversation_id)
     # Check if conversation exists
     conversation = storage.get_conversation(conversation_id)
     if conversation is None:
@@ -114,6 +130,13 @@ async def send_message(conversation_id: str, request: SendMessageRequest):
         stage3_result
     )
 
+    logger.info(
+        "send_message complete for %s: stage1=%d stage2=%d",
+        conversation_id,
+        len(stage1_results),
+        len(stage2_results),
+    )
+
     # Return the complete response with metadata
     return {
         "stage1": stage1_results,
@@ -129,6 +152,7 @@ async def send_message_stream(conversation_id: str, request: SendMessageRequest)
     Send a message and stream the 3-stage council process.
     Returns Server-Sent Events as each stage completes.
     """
+    logger.info("send_message_stream received for conversation %s", conversation_id)
     # Check if conversation exists
     conversation = storage.get_conversation(conversation_id)
     if conversation is None:
